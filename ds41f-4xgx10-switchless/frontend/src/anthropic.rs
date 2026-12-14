@@ -162,6 +162,14 @@ impl BlockKind {
     }
 }
 
+/// One streamed event in the official dialect: the `event:` line carries the JSON's `type`. Clients
+/// that switch on the event name drop bare `data:` lines (Claude Code then repeats the request
+/// without streaming). An Anthropic stream ends at `message_stop`; there is no `[DONE]`.
+fn sse_event(v: Value) -> Event {
+    let name = v["type"].as_str().unwrap_or("message").to_string();
+    Event::default().event(name).data(v.to_string())
+}
+
 /// A streamed answer. Without a pass it waits for the engine first: the stream starts at once
 /// and carries comments meanwhile, and a refusal is its error event (the chat path's shape).
 fn stream_messages(
@@ -175,10 +183,7 @@ fn stream_messages(
     tokio::spawn(async move {
         let aerror_event = |tx: tokio::sync::mpsc::Sender<Event>, status: StatusCode, kind: String, msg: String| async move {
             let _ = status;
-            let _ = tx
-                .send(Event::default().data(json!({"type": "error", "error": {"type": kind, "message": msg}}).to_string()))
-                .await;
-            let _ = tx.send(Event::default().data("[DONE]")).await;
+            let _ = tx.send(sse_event(json!({"type": "error", "error": {"type": kind, "message": msg}}))).await;
         };
         let pass = if let Some(pass) = pass {
             pass
@@ -204,7 +209,7 @@ fn stream_messages(
         let id = format!("msg_{}", app.random_hex(24));
         let mut send = |v: Value| {
             let tx = tx.clone();
-            async move { tx.send(Event::default().data(v.to_string())).await.is_err() }
+            async move { tx.send(sse_event(v)).await.is_err() }
         };
         if send(json!({"type": "message_start", "message": {"id": id, "type": "message", "role": "assistant",
                            "model": model, "content": [], "stop_reason": Value::Null, "stop_sequence": Value::Null,
@@ -597,6 +602,27 @@ fn refused_response(r: Refused) -> Response {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn streamed_events_carry_their_event_name() {
+        use axum::response::Sse;
+        // Every frame goes through sse_event, so its rendering by axum's SSE encoder is the wire
+        // dialect: the event name on its own line, the JSON as the data, no OpenAI terminator.
+        let frames = vec![
+            sse_event(json!({"type": "message_start", "message": {"id": "msg_1"}})),
+            sse_event(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "O"}})),
+            sse_event(json!({"type": "message_stop"})),
+            sse_event(json!({"type": "error", "error": {"type": "api_error", "message": "boom"}})),
+        ];
+        let stream = futures_util::stream::iter(frames.into_iter().map(Ok::<_, Infallible>));
+        let body = axum::body::to_bytes(Sse::new(stream).into_response().into_body(), 1 << 20).await.unwrap();
+        let wire = String::from_utf8(body.to_vec()).unwrap();
+        assert!(wire.starts_with("event: message_start\ndata: {\"type\":\"message_start\""), "{wire}");
+        for name in ["content_block_delta", "message_stop", "error"] {
+            assert!(wire.contains(&format!("\nevent: {name}\ndata: {{\"type\":\"{name}\"")), "{wire}");
+        }
+        assert!(!wire.contains("[DONE]"), "{wire}");
+    }
 
     #[test]
     fn system_string_and_blocks_become_a_system_message() {
