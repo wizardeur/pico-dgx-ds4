@@ -854,6 +854,7 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Ge
     let ctx = info.max_context as usize;
     if plan.ids.len() >= ctx {
         app.sessions.lock().unwrap().abandon(plan.session_id);
+        eprintln!("refused: the prompt is {} tokens; the context window is {ctx}", plan.ids.len());
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
             "invalid_request_error".into(),
@@ -943,6 +944,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
     }
     let ctx = info.max_context as usize;
     if ids.len() >= ctx {
+        eprintln!("refused: the prompt is {} tokens with its images; the context window is {ctx}", ids.len());
         return Err(bad(format!("the prompt is {} tokens with its images; the context window is {ctx}", ids.len())));
     }
     let max_new = (p.max_tokens as usize).min(ctx - ids.len()) as u32;
