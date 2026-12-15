@@ -26,6 +26,9 @@ fn usage() -> ! {
       --prediction-max N        the most prediction tokens sent: 65536
       --temperature T --top-p P sampling defaults: 1.0 and 0.95
       --no-loop-guard           do not stop repetition loops
+      --duplicate-params HOW    a parameter named twice in one tool call: keep-first (the repeat is dropped and
+                                the call stands; the default) or error (the reference's refusal: the block
+                                becomes plain text)
       --dump-dir DIR            write each request, prompt and ids to DIR, and at its end the output's
                                 ids (N.out.json; debugging and bench traces)
       --hold-s N                while the engine is down (the ring lent, or a restart), a request
@@ -131,6 +134,16 @@ fn serve(args: &[String]) {
         prediction_max: parse_opt(args, "--prediction-max", 65536usize),
         default_effort: parse_opt(args, "--effort", 75i64).clamp(1, 100),
         encoding: encoding_opt(args),
+        duplicate_params: match opt(args, "--duplicate-params").as_deref() {
+            // the server keeps the call: its other choice for a malformed block is raw DSML as text,
+            // which is never what the client wanted; `error` restores the reference's refusal
+            None | Some("keep-first") => dsfront::encoding::DuplicateParams::KeepFirst,
+            Some("error") => dsfront::encoding::DuplicateParams::Error,
+            Some(v) => {
+                eprintln!("bad value for --duplicate-params: {v} (error or keep-first)");
+                std::process::exit(2)
+            }
+        },
         default_thinking: default_thinking(args),
         default_temperature: parse_opt(args, "--temperature", 1.0f32),
         default_top_p: parse_opt(args, "--top-p", 0.95f32),

@@ -1015,8 +1015,24 @@ fn match_param(s: &str) -> Option<(String, String, String)> {
     None
 }
 
+/// What a tool call does about a parameter named twice inside one invoke. The reference raises
+/// (`Error`). A model that is told one order of arguments (the tool's schema: description before
+/// command) and shown another in the conversation's history (command before description) can write
+/// the call's description again after its command; `KeepFirst` drops such a repeat and keeps the
+/// call, where `Error` turns the whole block into plain content.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum DuplicateParams {
+    #[default]
+    Error,
+    KeepFirst,
+}
+
 /// encoding.py parse_tool_calls: (new index, last stop, [(name, arguments json)]).
-fn parse_tool_calls(mut index: usize, text: &str) -> Result<(usize, Option<String>, Vec<(String, String)>), EncodeError> {
+fn parse_tool_calls(
+    mut index: usize,
+    text: &str,
+    duplicates: DuplicateParams,
+) -> Result<(usize, Option<String>, Vec<(String, String)>), EncodeError> {
     let calls_end = format!("</{DSML}{TOOL_CALLS_BLOCK}>");
     let call_start = format!("<{DSML}{TOOL_CALL_TAG}");
     let call_end = format!("</{DSML}{TOOL_CALL_TAG}");
@@ -1046,10 +1062,13 @@ fn parse_tool_calls(mut index: usize, text: &str) -> Result<(usize, Option<Strin
             let (i, pc, _) = read_until_stop(index, text, &[&param_end]);
             index = i;
             let (pname, flag, value) = match_param(pc).ok_or_else(|| err(format!("Parameter format error: '{pc}'")))?;
-            if args.iter().any(|(k, _, _)| *k == pname) {
+            let repeated = args.iter().any(|(k, _, _)| *k == pname);
+            if repeated && duplicates == DuplicateParams::Error {
                 return Err(err(format!("Duplicate parameter name: '{pname}'")));
             }
-            args.push((pname, value, flag));
+            if !repeated {
+                args.push((pname, value, flag));
+            }
             let (i, c, s) = read_until_stop(index, text, &[&param_start, &call_end]);
             index = i;
             stop = s.map(str::to_string);
@@ -1074,6 +1093,16 @@ pub struct ParsedMessage {
 /// encoding.py parse_message_from_completion_text: the whole completion, ending with EOS. 1017's
 /// refuses a tool name it cannot split (a second `::`).
 pub fn parse_message_from_completion_text(text: &str, mode: ThinkingMode, enc: Encoding) -> Result<ParsedMessage, EncodeError> {
+    parse_message_with(text, mode, enc, DuplicateParams::Error)
+}
+
+/// parse_message_from_completion_text under a policy for a parameter named twice inside one invoke.
+pub fn parse_message_with(
+    text: &str,
+    mode: ThinkingMode,
+    enc: Encoding,
+    duplicates: DuplicateParams,
+) -> Result<ParsedMessage, EncodeError> {
     let tc_start = format!("\n\n<{DSML}{TOOL_CALLS_BLOCK}");
     let mut index = 0;
     let mut reasoning = String::new();
@@ -1091,7 +1120,7 @@ pub fn parse_message_from_completion_text(text: &str, mode: ThinkingMode, enc: E
     let mut stop = stop.map(str::to_string);
     let mut calls = Vec::new();
     if stop.as_deref() == Some(tc_start.as_str()) {
-        let (i, s, c) = parse_tool_calls(index, text)?;
+        let (i, s, c) = parse_tool_calls(index, text, duplicates)?;
         index = i;
         calls = c;
         if enc == Encoding::V41_1017 {
@@ -1171,6 +1200,7 @@ pub struct StreamParser {
     name: String,
     args: Vec<(String, String, String)>,
     tools: bool,
+    duplicates: DuplicateParams,
     pub saw_eos: bool,
 }
 
@@ -1183,6 +1213,7 @@ impl StreamParser {
     pub fn with_tools(mode: ThinkingMode, tools: bool) -> Self {
         StreamParser {
             tools,
+            duplicates: DuplicateParams::Error,
             phase: if mode == ThinkingMode::Thinking {
                 Phase::Reasoning
             } else if tools {
@@ -1198,6 +1229,12 @@ impl StreamParser {
             args: Vec::new(),
             saw_eos: false,
         }
+    }
+
+    /// How a parameter named twice inside one invoke is treated (the reference: the block fails).
+    pub fn duplicates(mut self, d: DuplicateParams) -> Self {
+        self.duplicates = d;
+        self
     }
 
     pub fn tool_calls_seen(&self) -> usize {
@@ -1428,11 +1465,14 @@ impl StreamParser {
                             self.fail(out);
                             continue;
                         };
-                        if self.args.iter().any(|(k, _, _)| *k == pname) {
+                        let repeated = self.args.iter().any(|(k, _, _)| *k == pname);
+                        if repeated && self.duplicates == DuplicateParams::Error {
                             self.fail(out);
                             continue;
                         }
-                        self.args.push((pname, value, flag));
+                        if !repeated {
+                            self.args.push((pname, value, flag));
+                        }
                         self.pos = p + s.len();
                         self.scan = self.pos;
                         self.phase = Phase::AfterParam;
@@ -1601,5 +1641,45 @@ mod tests {
         assert_eq!(calls, whole.tool_calls);
         assert_eq!(calls[0].1, "{\"path\": \"a.txt\", \"n\": 3}");
         assert!(p.saw_eos);
+    }
+
+    #[test]
+    fn repeated_parameter_keeps_the_call_or_fails_by_policy() {
+        // A model told "description before command" by the tool's schema, and shown "command before
+        // description" by the conversation's history, wrote the description again after the command.
+        let text = "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"description\" string=\"true\">List runs</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"command\" string=\"true\">gh run list</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"description\" string=\"true\">Probe endpoints</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"description\" string=\"true\">Probe endpoints</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"command\" string=\"true\">curl x</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"description\" string=\"true\">Probe endpoints</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>";
+        let strict = parse_message_from_completion_text(text, ThinkingMode::Chat, Encoding::V41).unwrap_err();
+        assert!(format!("{strict:?}").contains("Duplicate parameter name"), "{strict:?}");
+        let kept = parse_message_with(text, ThinkingMode::Chat, Encoding::V41, DuplicateParams::KeepFirst).unwrap();
+        assert_eq!(
+            kept.tool_calls,
+            vec![
+                ("bash".to_string(), "{\"description\": \"List runs\", \"command\": \"gh run list\"}".to_string()),
+                ("bash".to_string(), "{\"description\": \"Probe endpoints\", \"command\": \"curl x\"}".to_string()),
+            ]
+        );
+        // the streamed call follows the same policy, whatever the chunking
+        for d in [DuplicateParams::Error, DuplicateParams::KeepFirst] {
+            let mut p = StreamParser::new(ThinkingMode::Chat).duplicates(d);
+            let mut out = Vec::new();
+            let chars: Vec<char> = text.chars().collect();
+            for ch in chars.chunks(5) {
+                p.push(&ch.iter().collect::<String>(), &mut out);
+            }
+            p.finish(&mut out);
+            let calls: Vec<(String, String)> = out
+                .iter()
+                .filter_map(|x| match x {
+                    Delta::ToolCall(_, n, a) => Some((n.clone(), a.clone())),
+                    _ => None,
+                })
+                .collect();
+            if d == DuplicateParams::KeepFirst {
+                assert_eq!(calls, kept.tool_calls);
+                assert_eq!(p.tool_calls_seen(), 2);
+            } else {
+                assert!(calls.is_empty() && p.tool_calls_seen() == 0, "the reference policy fails the block into content");
+            }
+        }
     }
 }

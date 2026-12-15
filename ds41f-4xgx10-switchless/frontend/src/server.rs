@@ -5,7 +5,7 @@
 //! matched to a session for prefix reuse, sent to rank 0, and the streamed ids are decoded, checked
 //! for stop strings and loops, and parsed into reasoning, content and tool calls.
 
-use crate::encoding::{api_tool_name, encode_messages, Delta, EncodeOptions, Encoding, StreamParser, ThinkingMode};
+use crate::encoding::{api_tool_name, encode_messages, Delta, DuplicateParams, EncodeOptions, Encoding, StreamParser, ThinkingMode};
 use crate::engine::{EngineClient, Event as EngineEvent};
 use crate::gate::{Gate, Pass, Refused, RETRY_AFTER_S};
 use crate::guard::{LoopGuard, StopMatcher, LINE_WINDOW_TOKENS};
@@ -43,6 +43,8 @@ pub struct ServerConfig {
     pub default_effort: i64,
     /// The chat encoding: the weights' own encoding.py (V4.1, or 1017's).
     pub encoding: Encoding,
+    /// A parameter named twice inside one tool call: the reference's error, or the repeat dropped.
+    pub duplicate_params: DuplicateParams,
     pub default_thinking: bool,
     pub default_temperature: f32,
     pub default_top_p: f32,
@@ -287,6 +289,8 @@ pub struct Prepared {
     /// copy drafts: the texts of the request's `prediction` (OpenAI's predicted outputs), in order; empty
     /// for none or for a shape this server does not know
     pub prediction: Vec<String>,
+    /// How the streamed tool calls treat a parameter named twice inside one invoke.
+    pub duplicates: DuplicateParams,
 }
 
 /// The request's `prediction` as texts: `{"type": "content", "content": "text"}` or `"content": [{"type":
@@ -611,6 +615,7 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
         prediction: if cfg.prediction { prediction_texts(r.get("prediction")) } else { Vec::new() },
         images,
         rows_held: None,
+        duplicates: cfg.duplicate_params,
     })
 }
 
@@ -898,7 +903,7 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Ge
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
-        parser: StreamParser::with_tools(p.mode, p.tools),
+        parser: StreamParser::with_tools(p.mode, p.tools).duplicates(p.duplicates),
         dec: StreamDecoder::default(),
         ids: Vec::new(),
         kept: 0,
@@ -978,7 +983,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
-        parser: StreamParser::with_tools(p.mode, p.tools),
+        parser: StreamParser::with_tools(p.mode, p.tools).duplicates(p.duplicates),
         dec: StreamDecoder::default(),
         ids: Vec::new(),
         kept: 0,
@@ -1180,6 +1185,7 @@ pub(crate) mod tests {
             prediction_max: 65536,
             default_effort: 75,
             encoding: Encoding::V41,
+            duplicate_params: DuplicateParams::Error,
             default_thinking: false,
             default_temperature: 1.0,
             default_top_p: 0.95,
